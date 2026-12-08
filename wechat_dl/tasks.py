@@ -3,8 +3,11 @@
 """下载队列：探大小 → 分片并发下载 → 解密 → 校验 → 归档"""
 from __future__ import annotations
 
+import os
 import queue
 import re
+import shutil
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -66,16 +69,44 @@ class Downloader:
             except queue.Empty:
                 continue
             try:
-                self._process(item)
-            except G.ExpiredUrlError as e:
-                self.on_event("error", item, f"地址已过期，请重新播放该视频（{e}）")
-            except Exception as e:  # noqa: BLE001
-                self.on_event("error", item, f"{type(e).__name__}: {e}")
+                self._run_with_retry(item)
             finally:
                 with self._lock:
                     self._busy.discard(item.media_id)
 
+    def _run_with_retry(self, item: MediaItem) -> None:
+        """下载一个作品；失败时用最新扫描到的地址重试一次（令牌过期是最常见原因）"""
+        try:
+            self._process(item)
+            return
+        except G.ExpiredUrlError as e:
+            msg = f"地址已过期（{e}）"
+        except Exception as e:  # noqa: BLE001
+            msg = f"{type(e).__name__}: {e}"
+
+        resolver = getattr(self, "url_resolver", None)
+        if resolver is not None:
+            try:
+                fresh = resolver(item.media_id)
+            except Exception:  # noqa: BLE001
+                fresh = None
+            if fresh and fresh[0] and fresh[0] != item.url:
+                item.url, item.decode_key = fresh
+                self.on_event("log", None, "地址已刷新，正在重试下载…")
+                try:
+                    self._process(item)
+                    return
+                except G.ExpiredUrlError as e:
+                    msg = f"地址已过期（{e}）"
+                except Exception as e:  # noqa: BLE001
+                    msg = f"{type(e).__name__}: {e}"
+
+        item.status = "失败"
+        item.error = msg
+        self.on_event("error", item, msg)
+
     def _process(self, item: MediaItem) -> None:
+        item.error = ""
         self.on_event("status", item, "探测中")
         size, supports_range = G.probe(item.url)   # 一次探测，避免重复请求
         if size <= 0:
@@ -84,32 +115,86 @@ class Downloader:
         self.on_event("status", item, "下载中")
 
         safe_id = re.sub(r"[^0-9A-Za-z]", "", item.media_id)[:16] or "item"
-        tmp = self.out_dir / f".tmp_{safe_id}.part"
+        # 临时文件名带时间戳：避免上一次失败残留的同名文件被占用导致 PermissionError
+        stamp = int(time.time() * 1000)
+        work_dir = self._writable_dir(self.out_dir)
+        tmp = work_dir / f".tmp_{safe_id}_{stamp}.part"
         t0 = time.time()
 
         def _on_progress(done: int, total: int) -> None:
             pct = int(done * 100 / total) if total else 0
             self.on_event("progress", item, pct)
 
-        G.download(item.url, tmp, workers=self.workers, progress=False,
-                   total=size, supports_range=supports_range,
-                   progress_cb=_on_progress)
-        dt = time.time() - t0
+        try:
+            G.download(item.url, tmp, workers=self.workers, progress=False,
+                       total=size, supports_range=supports_range,
+                       progress_cb=_on_progress)
+            dt = time.time() - t0
 
-        self.on_event("status", item, "解密中")
-        changed = G.decrypt_file(tmp, item.decode_key)
-        ok, msg = G.verify_mp4(tmp)
-        if not ok:
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"解密后校验失败: {msg}")
+            self.on_event("status", item, "解密中")
+            changed = G.decrypt_file(tmp, item.decode_key)
+            ok, msg = G.verify_mp4(tmp)
+            if not ok:
+                raise RuntimeError(f"解密后校验失败: {msg}")
 
-        final = self._unique_path(item)
-        tmp.replace(final)
+            final = self._unique_path(item)
+            self._place_file(tmp, final)
+        except BaseException:
+            # 任何失败都清掉残留临时文件，避免越积越多或下次被占用
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         item.path = str(final)
         item.status = "已完成"
         speed = size / max(dt, 1e-6) / 1024 / 1024
         self.on_event("done", item, f"{size/1024/1024:.1f}MB {dt:.1f}s {speed:.1f}MB/s "
                                     f"{'已解密' if changed else '明文'}")
+
+    def _writable_dir(self, preferred: Path) -> Path:
+        """
+        找一个真正能写的临时目录。
+
+        用户可能把输出目录设到桌面/网盘同步目录/只读盘，写入时可能被安全软件或
+        同步客户端短暂占用（表现为 PermissionError [Errno 13]）。
+        依次尝试：输出目录 → 系统临时目录。
+        """
+        candidates = [preferred, Path(tempfile.gettempdir())]
+        for cand in candidates:
+            try:
+                cand.mkdir(parents=True, exist_ok=True)
+                probe = cand / f".wtest_{os.getpid()}_{int(time.time() * 1000)}"
+                probe.write_bytes(b"x")
+                probe.unlink(missing_ok=True)
+                if cand != preferred:
+                    self.on_event("log", None,
+                                  f"输出目录不可写，临时文件改用: {cand}")
+                return cand
+            except OSError:
+                continue
+        raise RuntimeError("找不到可写入的临时目录（输出目录与系统临时目录都不可写）")
+
+    def _place_file(self, src: Path, final: Path) -> None:
+        """把下载好的临时文件放到最终位置；被占用时重试，跨盘时复制。"""
+        final.parent.mkdir(parents=True, exist_ok=True)
+        last: OSError | None = None
+        for attempt in range(4):
+            try:
+                if src.drive.lower() == final.drive.lower():
+                    src.replace(final)
+                else:
+                    shutil.copy2(src, final)
+                    src.unlink(missing_ok=True)
+                return
+            except PermissionError as exc:      # 常见：杀软/索引器正在扫这个文件
+                last = exc
+                time.sleep(0.35 * (attempt + 1))
+            except OSError as exc:
+                last = exc
+                time.sleep(0.2)
+        raise RuntimeError(
+            f"无法写入输出目录（可能是权限不足或被安全软件拦截）：{final.parent} | {last}")
 
     def _unique_path(self, item: MediaItem) -> Path:
         base = item.safe_name()

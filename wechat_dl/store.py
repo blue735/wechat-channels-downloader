@@ -34,7 +34,7 @@ FIELDS = ("url", "decode_key", "title", "author", "duration", "size",
           "status", "path", "discovered", "cover_url")
 
 _SELECT = ("SELECT media_id,url,decode_key,title,author,duration,size,status,"
-           "path,discovered,cover_url,feed_id FROM items")
+           "path,discovered,cover_url,feed_id,error FROM items")
 
 
 class Store:
@@ -55,17 +55,20 @@ class Store:
         if "feed_id" not in cols:
             self.conn.execute("ALTER TABLE items ADD COLUMN feed_id TEXT")
             self.conn.commit()
+        if "error" not in cols:
+            self.conn.execute("ALTER TABLE items ADD COLUMN error TEXT")
+            self.conn.commit()
 
     def add(self, item: MediaItem) -> bool:
         """返回是否是新记录"""
         with self._lock:
             cur = self.conn.execute(
                 "INSERT OR IGNORE INTO items(media_id,url,decode_key,title,author,"
-                "duration,size,status,path,discovered,cover_url,feed_id) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "duration,size,status,path,discovered,cover_url,feed_id,error) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (item.media_id, item.url, item.decode_key, item.title, item.author,
                  item.duration, item.size, item.status, item.path, item.discovered,
-                 item.cover_url, item.feed_id))
+                 item.cover_url, item.feed_id, item.error))
             self.conn.commit()
             return cur.rowcount > 0
 

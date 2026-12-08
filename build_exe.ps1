@@ -127,6 +127,7 @@ foreach ($dir in @($DistDir, $WorkDir)) {
 $PyiArgs = @(
     '--noconfirm',
     '--windowed',
+    '--uac-admin',
     '--onedir',
     '--name', $ExeName
 )

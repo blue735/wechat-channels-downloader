@@ -78,7 +78,10 @@ EMPTY_TITLE = "还没有作品"
 EMPTY_GUIDE = ("① 点上方「开始监听」\n"
                "② 在微信里播放一个视频号视频\n"
                "③ 几秒内会自动出现在这里\n\n"
-               "启动前看过的内容不会显示（右键可导入）")
+               "只显示最近 1 小时有播放活动的作品（含正在播放的）")
+
+# 列表只显示最近这段时间内有播放活动的作品，避免把很久以前的历史全倒出来
+RECENT_WINDOW_SEC = 3600.0
 EMPTY_NO_MATCH_TITLE = "没有匹配的作品"
 EMPTY_NO_MATCH_BODY = "试试清空搜索关键词，或把筛选切回「全部」"
 
@@ -360,6 +363,8 @@ class VideoApp:
         self._oneshot_pending = False
         self._force_full_next = False
         self._baseline: set[str] | None = None
+        self._recent_window = RECENT_WINDOW_SEC
+        self._latest_media: dict[str, MediaItem] = {}
 
         # 下载 / 进度
         self._workers_current = 6
@@ -789,7 +794,7 @@ class VideoApp:
                               command=self._delete_selected)
         self.menu.add_command(label="恢复已忽略的作品",
                               command=self._restore_ignored)
-        self.menu.add_command(label="导入启动前的历史记录",
+        self.menu.add_command(label="导入更早的历史内容（最近 24 小时）",
                               command=self._import_baseline)
         self._style_menu()
 
@@ -1649,6 +1654,9 @@ class VideoApp:
         if path:
             self.var_detail_path.set("路径：" + _shorten_path(path, 76))
             self._set_path_style(True)
+        elif getattr(item, "error", ""):
+            self.var_detail_path.set("上次失败：" + _one_line(item.error, 90))
+            self._set_path_style(False)
         else:
             self.var_detail_path.set("路径：尚未下载，点「下载」后自动保存")
             self._set_path_style(False)
@@ -1933,7 +1941,7 @@ class VideoApp:
         if self._listening:
             return
         # 首次扫描是基线扫描（要读一遍微信内存，约 8 秒），先给个明确提示
-        if self._baseline is None and not self.items:
+        if not self.items and self._recent_window <= RECENT_WINDOW_SEC:
             try:
                 self.var_empty_title.set("正在初始化扫描…")
                 self.var_empty_body.set(
@@ -2044,32 +2052,27 @@ class VideoApp:
         self.last_scan = {"elapsed": elapsed, "count": len(items),
                           "time": time.time(), "error": ""}
 
-        # 首次扫描 = 基线：微信内存里本来就存着最近两小时播放过的记录，
-        # 这些不是"新抓到的"，全部丢弃，只显示启动之后新出现的作品。
-        if self._baseline is None:
-            self._baseline = {it.media_id for it in (items or []) if it.media_id}
-            self._log(f"启动基线：已忽略启动前就已存在的 {len(self._baseline)} 条历史内容"
-                      f"（右键菜单可导入）")
-            self._refresh_stats()
-            if not self.items:
-                self._update_empty_state()
-            return
-
+        # 只显示"最近活跃"的作品（含此刻正在播放的），避免把几小时前的历史全倒出来。
+        # 注意：不能用"启动时间"当分界——用户点监听之前就在播的视频也应该能看到。
+        recent_window = float(getattr(self, "_recent_window", RECENT_WINDOW_SEC))
+        now_ts = time.time()
         ignored = getattr(self, "_ignored", set())
-        baseline = self._baseline
         self._scan_error_count = 0
         self._last_scan_error = ""
         auto = self._auto_download_enabled()
         new_count = 0
         touched = False
+        skipped_old = 0
 
         for item in items or []:
             if not item or not item.media_id:
                 continue
+            self._latest_media[item.media_id] = item   # 保留最新地址，供下载/重试使用
             if item.media_id in ignored:
                 continue  # 用户清掉/删除过的作品，不再自动出现
-            if item.media_id in baseline:
-                continue  # 启动前就存在的历史内容，不导入
+            if item.discovered and now_ts - item.discovered > recent_window:
+                skipped_old += 1
+                continue
             existing = self.items.get(item.media_id)
 
             if existing is None:
@@ -2199,6 +2202,7 @@ class VideoApp:
 
         elif kind == "done":
             target.status = "已完成"
+            target.error = ""
             if item.path:
                 target.path = item.path
             if item.size:
@@ -2208,7 +2212,8 @@ class VideoApp:
                 self._current_mid = None
             self._set_progress_value(0)
             self._update_row(target)
-            self._persist_status(target, path=target.path, size=target.size)
+            self._persist_status(target, path=target.path, size=target.size,
+                                 error="")
             self._refresh_stats()
             self._refresh_detail()
             name = Path(target.path).name if target.path else "?"
@@ -2216,12 +2221,13 @@ class VideoApp:
 
         elif kind == "error":
             target.status = "失败"
+            target.error = str(payload or "")
             self._progress.pop(media_id, None)
             if self._current_mid == media_id:
                 self._current_mid = None
             self._set_progress_value(0)
             self._update_row(target)
-            self._persist_status(target)
+            self._persist_status(target, error=target.error)
             self._refresh_stats()
             self._refresh_detail()
             self._log(f"下载失败: {_display_name(target)} | {payload}")
@@ -2270,6 +2276,8 @@ class VideoApp:
             workers = self._read_workers()
             downloader = Downloader(out_dir, workers=workers,
                                     on_event=self._on_download_event)
+            # 失败重试时用最新扫描到的地址
+            downloader.url_resolver = self._resolve_fresh_url
             downloader.start()
         except Exception as exc:  # noqa: BLE001
             self._log(f"创建下载器失败: {type(exc).__name__}: {exc}")
@@ -2279,10 +2287,24 @@ class VideoApp:
         self._log(f"下载器就绪: {out_dir}（并发 {workers}）")
         return downloader
 
+    def _resolve_fresh_url(self, media_id: str) -> tuple[str, str] | None:
+        """返回最近一次扫描看到的地址与密钥（用于失败重试）"""
+        latest = getattr(self, "_latest_media", {}).get(media_id)
+        if latest is None or not latest.url:
+            return None
+        return latest.url, latest.decode_key
+
     def _submit_one(self, item: MediaItem, auto: bool = False) -> bool:
         if not item.url:
             self._log(f"跳过（没有下载地址）: {_display_name(item)}")
             return False
+        # 地址可能已经刷新过（同一作品重播会换 token），提交前用最新的
+        fresh = self._latest_media.get(item.media_id)
+        if fresh is not None and fresh.url and fresh.url != item.url:
+            item.url = fresh.url
+            if fresh.decode_key:
+                item.decode_key = fresh.decode_key
+        item.error = ""
         downloader = self._ensure_downloader()
         if downloader is None:
             return False
@@ -2445,13 +2467,9 @@ class VideoApp:
                   + ("，并加入忽略名单" if answer else "（仅清空显示）"))
 
     def _import_baseline(self) -> None:
-        """把「启动前已存在」的历史内容导入列表（默认是丢弃的）"""
-        if self._baseline is None:
-            self._log("还没有建立启动基线，请稍候再试")
-            return
-        count = len(self._baseline)
-        self._baseline = set()
-        self._log(f"已解除启动基线（{count} 条历史内容将在下次扫描时导入）")
+        """放宽时间窗口，把内存里更早的内容也导入列表"""
+        self._recent_window = 24 * 3600.0
+        self._log("已放宽到最近 24 小时，正在重新扫描导入…")
         self._request_scan_now()
 
     def _restore_ignored(self) -> None:

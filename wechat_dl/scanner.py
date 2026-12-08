@@ -98,6 +98,7 @@ class MediaItem:
     discovered: float = field(default_factory=time.time)
     cover_url: str = ""
     feed_id: str = ""          # 视频号对象 ID，用于后台关联标题/作者
+    error: str = ""            # 最近一次失败原因（持久化，便于排查）
 
     def safe_name(self) -> str:
         author = BAD_CHARS.sub("_", self.author)[:24] or "未知作者"
@@ -289,7 +290,8 @@ def _collect_meta(txt: str, id_meta: dict[str, tuple[str, str]]) -> bool:
 def _collect_flow(data: bytes, pos: int,
                   flow_keys: dict[str, str],
                   full_urls: dict[str, str],
-                  flow_feed: dict[str, str]) -> None:
+                  flow_feed: dict[str, str],
+                  flow_ts: dict[str, float] | None = None) -> None:
     """
     从遥测日志/网络缓存里收集两类信息，按 encfilekey 关联：
 
@@ -327,6 +329,8 @@ def _collect_flow(data: bytes, pos: int,
             ts //= 1000
         if time.time() - ts > FLOW_MAX_AGE_SEC:
             return
+        if flow_ts is not None:
+            flow_ts[enc] = max(flow_ts.get(enc, 0.0), float(ts))
     flow_keys[enc] = key
     # 日志行开头是 feedId（与 feed 缓存的键一致），用于关联标题/作者
     before = data[max(0, pos - 400):pos]
@@ -403,6 +407,7 @@ def _all_regions(handle, max_bytes: int | None = None):
 
 _HOT: dict[int, list[tuple[int, int]]] = {}
 _KNOWN: dict[int, dict[int, int]] = {}
+_BIG_DONE: set[int] = set()   # 已对哪些进程做过"大区域分类"
 FULL_SCAN_INTERVAL = 300.0
 # 全量扫描时跳过超过该大小的内存区域：实测有内容的区域中位数仅 0.7MB，
 # 几十 MB 的大块基本都是视频分片缓冲区，读它只会拖慢扫描。
@@ -452,7 +457,8 @@ def _quick_regions(handle, pid: int) -> tuple[list[tuple[int, int]], dict[int, i
 
 def _scan_regions(handle, regions, pats, win_bytes, hosts,
                   found, flow_keys, full_urls, flow_feed, id_meta,
-                  meta_hot: list | None = None) -> list[tuple[int, int]]:
+                  meta_hot: list | None = None,
+                  flow_ts: dict[str, float] | None = None) -> list[tuple[int, int]]:
     """扫描给定区域，返回其中真正出现过内容的区域（热区）"""
     hot: list[tuple[int, int]] = []
     for addr, size in regions:
@@ -474,7 +480,7 @@ def _scan_regions(handle, regions, pats, win_bytes, hosts,
             p = data.find(NEEDLE_FLOW)
             while p >= 0:
                 before = (len(flow_keys), len(full_urls), len(flow_feed))
-                _collect_flow(data, p, flow_keys, full_urls, flow_feed)
+                _collect_flow(data, p, flow_keys, full_urls, flow_feed, flow_ts)
                 if (len(flow_keys), len(full_urls), len(flow_feed)) != before:
                     hit = True
                 p = data.find(NEEDLE_FLOW, p + len(NEEDLE_FLOW))
@@ -517,6 +523,7 @@ def scan_once(include_wechat_main: bool = True,
     flow_keys: dict[str, str] = {}
     full_urls: dict[str, str] = {}
     flow_feed: dict[str, str] = {}      # encfilekey -> feedId
+    flow_ts: dict[str, float] = {}      # encfilekey -> 最近一次播放时间戳（来自日志）
     # 快扫不解析标题（id_meta=None），标题由后台 refresh_meta() 补；
     # 全量扫描顺便把 feed 缓存区域收集进 _META_HOT。
     id_meta = _ID_META if full else None
@@ -531,22 +538,33 @@ def scan_once(include_wechat_main: bool = True,
         if not handle:
             continue
         try:
-            if full:
-                # 区域表（含大块）用于增量判断；扫描时跳过大块
-                _KNOWN[pid] = {a: s for a, s in _all_regions(handle)}
-                scan_list = list(_all_regions(handle, MAX_FULL_REGION_BYTES))
-                meta_hot: list = []
+            if full or pid not in _KNOWN:
+                # 全量（或第一次见到的进程）：小区域全扫 + 大区域分类
+                all_regions = list(_all_regions(handle))
+                _KNOWN[pid] = {a: s for a, s in all_regions}
+                small = [(a, s) for a, s in all_regions if s <= MAX_FULL_REGION_BYTES]
+                big_hot = [(a, s) for a, s in (_HOT.get(pid) or [])
+                           if s > MAX_FULL_REGION_BYTES]
+                classify = pid not in _BIG_DONE
+                if classify:
+                    big = [(a, s) for a, s in all_regions if s > MAX_FULL_REGION_BYTES]
+                    _BIG_DONE.add(pid)
+                    scan_list = small + big
+                else:
+                    scan_list = small + big_hot
+                hots: list = []
                 hot = _scan_regions(handle, scan_list, pats, win_bytes, hosts,
                                     found, flow_keys, full_urls, flow_feed, id_meta,
-                                    meta_hot)
+                                    hots, flow_ts)
                 _HOT[pid] = hot
-                if meta_hot:
-                    _META_HOT[pid] = meta_hot
+                if hots:
+                    _META_HOT[pid] = hots
             else:
                 regions, current = _quick_regions(handle, pid)
                 if regions:
                     hit = _scan_regions(handle, regions, pats, win_bytes, hosts,
-                                        found, flow_keys, full_urls, flow_feed, id_meta)
+                                        found, flow_keys, full_urls, flow_feed, id_meta,
+                                        None, flow_ts)
                     if hit:
                         merged = {(a, s) for a, s in (_HOT.get(pid) or [])}
                         merged.update(hit)
@@ -561,6 +579,7 @@ def scan_once(include_wechat_main: bool = True,
         _HOT.pop(pid, None)
         _KNOWN.pop(pid, None)
         _META_HOT.pop(pid, None)
+        _BIG_DONE.discard(pid)
 
     # 原生链路：只有 key 和完整地址都齐的条目才能下载
     for enc, key in flow_keys.items():
@@ -578,7 +597,8 @@ def scan_once(include_wechat_main: bool = True,
         if not title:
             title = "视频号作品 " + time.strftime("%H:%M:%S", time.localtime())
         item = MediaItem(media_id=mid, url=url, decode_key=key, feed_id=fid,
-                         title=title[:200], author=author[:60])
+                         title=title[:200], author=author[:60],
+                         discovered=flow_ts.get(enc) or time.time())
         prev = found.get(mid)
         if prev is None or _score(item) > _score(prev):
             found[mid] = item

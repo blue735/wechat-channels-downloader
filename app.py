@@ -37,6 +37,44 @@ def _log_to_data(name: str, lines: list[str]) -> None:
         pass
 
 
+def writetest() -> int:
+    """诊断：逐个测试关键目录的可写性（结果写入 data/writetest.log）"""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    lines: list[str] = []
+    _say(lines, "=" * 56)
+    _say(lines, "输出目录可写性诊断")
+    _say(lines, "=" * 56)
+    try:
+        from wechat_dl.paths import app_root, data_dir
+        root = app_root()
+    except Exception:  # noqa: BLE001
+        root = Path.cwd()
+        data_dir = root / "data"
+    candidates = [
+        ("exe 所在目录", root),
+        ("exe目录/downloads", root / "downloads"),
+        ("桌面", Path.home() / "Desktop"),
+        ("E盘根目录", Path("E:\\")),
+        ("用户下载目录", Path.home() / "Downloads"),
+        ("系统临时目录", Path(tempfile.gettempdir())),
+    ]
+    for label, path in candidates:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            probe = path / f".wt_{os.getpid()}.tmp"
+            probe.write_bytes(b"x" * 1024)
+            size = probe.stat().st_size
+            probe.unlink()
+            _say(lines, f"[OK  ] {label:<18} {path}  (写入 {size} 字节成功)")
+        except Exception as exc:  # noqa: BLE001
+            _say(lines, f"[FAIL] {label:<18} {path}  -> {type(exc).__name__}: {exc}")
+    _log_to_data("writetest.log", lines)
+    return 0
+
+
 def selftest() -> int:
     """无头自检：不创建任何窗口。返回 0 表示通过。"""
     import tempfile
@@ -96,6 +134,8 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if "--selftest" in args:
         return selftest()
+    if "--writetest" in args:
+        return writetest()
     if "--help" in args or "-h" in args:
         try:
             print(__doc__)
