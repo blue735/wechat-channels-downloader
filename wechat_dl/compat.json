@@ -1,0 +1,16 @@
+{
+  "window_chars": 45000,
+  "fields": {
+    "decode_key": "\"decodeKey\"\\s*:\\s*\"(\\d{1,20})\"",
+    "url": "\"url\"\\s*:\\s*\"(https?://[^\"]{10,60}?/251/20302/stodownload\\?[^\"]{20,3000})\"",
+    "url_token": "\"urlToken\"\\s*:\\s*\"([^\"]{0,3000})\"",
+    "title": "\"description\"\\s*:\\s*\"([^\"]{0,200})\"",
+    "author": "\"nickname\"\\s*:\\s*\"([^\"]{0,80})\"",
+    "duration": "\"videoPlayLen\"\\s*:\\s*(\\d{1,9})",
+    "cover": "\"(?:coverUrl|fullCoverUrl|thumbUrl)\"\\s*:\\s*\"(https?://[^\"]{10,2000})\""
+  },
+  "hosts_replace": {
+    "wxapp.tc.qq.com": "finder.video.qq.com",
+    "vweixinf.tc.qq.com": "finder.video.qq.com"
+  }
+}
