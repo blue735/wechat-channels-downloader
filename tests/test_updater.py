@@ -161,14 +161,19 @@ class GithubReleaseTest(unittest.TestCase):
                     f"releases/download/v3.1.0/{self.name}")
         self.asset = {"name": self.name, "browser_download_url": self.url,
                       "state": "uploaded", "size": len(PAYLOAD), "digest": "sha256:" + SHA}
+        self.setup = dict(self.asset, name=self.name.replace(".zip", "-setup.exe"),
+                          browser_download_url=self.url.replace(".zip", "-setup.exe"))
         self.release = {"tag_name": "v3.1.0", "draft": False, "prerelease": False,
-                        "body": "修复兼容问题", "assets": [{"name": "test.zip"}, self.asset]}
+                        "body": "修复兼容问题", "assets": [self.setup, self.asset]}
 
-    def _check(self, **changes):
+    def _check(self, installed=False, **changes):
         payload = json.dumps(dict(self.release, **changes)).encode("utf-8")
         proxy = "http://127.0.0.1:8080"
-        with mock.patch.object(updater, "_fetch", return_value=payload) as fetch:
-            result = updater.check_for_update("3.0.0", updater.GITHUB_UPDATE_URL, proxy=proxy)
+        with (
+            mock.patch.object(updater, "_fetch", return_value=payload) as fetch,
+            mock.patch.object(updater, "is_installed", return_value=installed),
+        ):
+            result = updater.check_for_update("3.0.1", updater.GITHUB_UPDATE_URL, proxy=proxy)
         fetch.assert_called_once_with(updater.GITHUB_UPDATE_URL, updater.MANIFEST_MAX_BYTES,
                                       updater.TIMEOUT, proxy=proxy)
         return result
@@ -179,9 +184,23 @@ class GithubReleaseTest(unittest.TestCase):
         self.assertEqual(info, updater.UpdateInfo("3.1.0", self.url, SHA, len(PAYLOAD),
                                                   "修复兼容问题", portable=True))
 
+    def test_installed_copy_picks_windows_setup(self):
+        info, err = self._check(installed=True)
+        self.assertEqual(err, "")
+        self.assertEqual(info, updater.UpdateInfo("3.1.0", self.setup["browser_download_url"],
+                                                  SHA, len(PAYLOAD), "修复兼容问题"))
+
+    def test_each_edition_requires_its_own_attachment(self):
+        for installed, asset, expected in ((True, self.asset, "安装版"),
+                                           (False, self.setup, "绿色版")):
+            with self.subTest(installed=installed):
+                info, err = self._check(installed=installed, assets=[asset])
+                self.assertIsNone(info)
+                self.assertIn(expected, err)
+
     def test_older_legacy_release_does_not_require_new_asset_name(self):
         self.assertEqual(self._check(tag_name="v2", assets=[]), (None, ""))
-        self.assertEqual(self._check(tag_name="v3.0.0", assets=[]), (None, ""))
+        self.assertEqual(self._check(tag_name="v3.0.1", assets=[]), (None, ""))
 
     def test_rejects_unpublished_or_mismatched_asset(self):
         for changes in ({"state": "new"}, {"name": "other.zip"},

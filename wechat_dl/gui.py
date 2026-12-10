@@ -2715,8 +2715,8 @@ class VideoApp:
                         variable=self.var_update_auto).grid(
             row=row, column=0, columnspan=2, sticky="w", pady=(2, 0))
         row += 1
-        ttk.Label(frame, text="默认从 GitHub Releases 检查 Windows x64 绿色版。"
-                              "下载后请完整解压，再启动新版本。",
+        ttk.Label(frame, text="默认从 GitHub Releases 检查更新。"
+                              "安装版可覆盖升级，绿色版下载后请完整解压。",
                   style="Sub.TLabel", wraplength=400,
                   justify="left").grid(row=row, column=0, columnspan=2,
                                        sticky="w", pady=(0, 0))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-从 GitHub Releases 下载 Windows 绿色版，也支持自定义清单中的安装包。
+从 GitHub Releases 下载 Windows 安装版或绿色版，也支持自定义更新清单。
 
 安全约束：
   * 只接受 https 清单/下载地址（本机 127.0.0.1/localhost 的 http 仅供测试）；
@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 GITHUB_REPO = "blue735/wechat-channels-downloader"
 GITHUB_UPDATE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 PORTABLE_FILENAME = "wechat-channels-downloader-v{}-windows-x64.zip"
+INSTALLER_FILENAME = "wechat-channels-downloader-v{}-windows-x64-setup.exe"
 MANIFEST_MAX_BYTES = 64 * 1024
 DOWNLOAD_MAX_BYTES = 200 * 1024 * 1024
 TIMEOUT = 10.0
@@ -135,7 +136,7 @@ def validate_manifest(raw) -> UpdateInfo:
                       size=size, notes=notes)
 
 
-def _github_release_info(raw, current_version: str) -> UpdateInfo | None:
+def _github_release_info(raw, current_version: str, *, installed: bool) -> UpdateInfo | None:
     release = _load_json_object(raw)
     if release.get("draft") is not False or release.get("prerelease") is not False:
         raise UpdateError("GitHub 未返回正式发布版本")
@@ -146,7 +147,9 @@ def _github_release_info(raw, current_version: str) -> UpdateInfo | None:
     if compare_versions(version, current_version) <= 0:
         return None
 
-    name = PORTABLE_FILENAME.format(version)
+    filename = INSTALLER_FILENAME if installed else PORTABLE_FILENAME
+    edition = "安装版" if installed else "绿色版"
+    name = filename.format(version)
     url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{name}"
     assets = release.get("assets")
     if not isinstance(assets, list):
@@ -154,22 +157,22 @@ def _github_release_info(raw, current_version: str) -> UpdateInfo | None:
     asset = next((item for item in assets
                   if isinstance(item, dict) and item.get("name") == name), None)
     if asset is None or asset.get("state") != "uploaded":
-        raise UpdateError(f"GitHub 发布缺少 Windows x64 绿色版附件 {name}")
+        raise UpdateError(f"GitHub 发布缺少 Windows x64 {edition}附件 {name}")
     if asset.get("browser_download_url") != url:
-        raise UpdateError("GitHub 绿色版附件的下载地址不正确")
+        raise UpdateError(f"GitHub {edition}附件的下载地址不正确")
 
     size = asset.get("size")
     digest = asset.get("digest")
     if type(size) is not int or not 0 < size <= DOWNLOAD_MAX_BYTES:
-        raise UpdateError("GitHub 绿色版附件的大小无效")
+        raise UpdateError(f"GitHub {edition}附件的大小无效")
     if not isinstance(digest, str) or not digest.startswith("sha256:"):
-        raise UpdateError("GitHub 绿色版附件缺少完整性信息")
+        raise UpdateError(f"GitHub {edition}附件缺少完整性信息")
     checksum = digest.removeprefix("sha256:").lower()
     if not _SHA256_RE.fullmatch(checksum):
-        raise UpdateError("GitHub 绿色版附件的完整性信息无效")
+        raise UpdateError(f"GitHub {edition}附件的完整性信息无效")
     notes = release.get("body")
     return UpdateInfo(version, url, checksum, size,
-                      notes[:2000] if isinstance(notes, str) else "", portable=True)
+                      notes[:2000] if isinstance(notes, str) else "", portable=not installed)
 
 
 def _build_opener(proxy: str | None = None):
@@ -214,7 +217,7 @@ def check_for_update(current_version: str, manifest_url: str,
     try:
         raw = _fetch(url, MANIFEST_MAX_BYTES, timeout, proxy=proxy)
         if url == GITHUB_UPDATE_URL:
-            return _github_release_info(raw, current_version), ""
+            return _github_release_info(raw, current_version, installed=is_installed()), ""
         info = validate_manifest(raw)
     except UpdateError as exc:
         logger.warning("检查更新失败：%s", exc)
@@ -312,7 +315,7 @@ def is_installed(app_root=None) -> bool:
     """安装版判定：exe 同目录存在 Inno 的 unins000.exe（绿色版没有）。"""
     try:
         root = Path(app_root) if app_root else Path(sys.executable).resolve().parent
-        return (root / "unins000.exe").exists()
+        return (root / "unins000.exe").is_file()
     except Exception:  # noqa: BLE001
         return False
 

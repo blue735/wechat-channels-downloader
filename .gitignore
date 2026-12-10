@@ -6,6 +6,7 @@ __pycache__/
 /downloads/
 /build/
 /dist/
+/dist_installer/
 /probe/
 /ref/
 

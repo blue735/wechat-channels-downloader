@@ -2,18 +2,21 @@
 
 微信视频号采集器是一个 Windows 桌面工具。开启监听后，它会在列表中显示本机微信中新播放的视频号作品，支持搜索、筛选和批量保存为 MP4。请仅保存你自己的作品或已获授权的内容。
 
-## 运行绿色版
+## 下载 Windows 版
 
-V3 的版本号是 `3.0.0`。在发布页面下载 Windows x64 绿色版。[GitHub Releases](https://github.com/blue735/wechat-channels-downloader/releases/latest)
+V3.0.1 提供 Windows x64 安装版和绿色版。[GitHub Releases](https://github.com/blue735/wechat-channels-downloader/releases/latest)
 
-将压缩包完整解压到可写目录，双击 `视频号采集器.exe`。绿色版自带运行环境，请把 `_internal/` 与 EXE 放在同一目录。
+- **安装版**。运行文件名以 `-setup.exe` 结尾的安装包，按提示安装。完成后可从开始菜单打开，也可在 Windows「已安装的应用」中卸载。卸载会保留配置、作品记录和下载文件。
+- **绿色版**。将 ZIP 完整解压到可写目录，双击 `视频号采集器.exe`。请把 `_internal/` 与 EXE 放在同一目录。
 
-适用环境为 Windows x64 和微信桌面客户端，适配基准是微信 `4.2.1.11`。当前 EXE 是请求管理员权限的未签名构建。
+适用环境为 Windows x64 和微信桌面客户端，适配基准是微信 `4.2.1.11`。安装程序按当前用户安装，运行采集器需要管理员权限。安装包和主程序为未签名构建。
 
 ## GitHub 更新
 
 - **兼容规则**。程序每天最多从 GitHub 检查一次。通过验证的规则会在后续扫描时生效，也可在「设置 → 规则更新」里立即检查。
-- **程序版本**。程序通过 GitHub Releases 检查新版本，经确认后将绿色版下载到 `data/updates/`。完整解压到新目录，退出旧程序后，可复制旧目录下的 `data/` 和 `downloads/` 再启动新版本。
+- **程序版本**。程序通过 GitHub Releases 按当前运行方式检查更新，经确认后下载到 `data/updates/`。安装版可覆盖升级。绿色版请完整解压到新目录，退出旧程序后，可复制旧目录下的 `data/` 和 `downloads/` 再启动新版本。
+
+从绿色版换到安装版时，先完成安装并退出旧程序，再把原目录的 `data/` 和 `downloads/` 复制到安装目录。默认安装位置是 `%LOCALAPPDATA%\视频号采集器`。
 
 两项检查都支持在设置中关闭自动检查或指定 HTTPS 地址。升级时保留已保存的地址，包括曾手动留空的字段。
 
@@ -66,9 +69,10 @@ python -m unittest discover -s tests
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\build_exe.ps1
+.\.venv\Scripts\python.exe -m tools.package_windows --zip
 ```
 
-构建产物位于 `dist/视频号采集器/`。分发时需要一并保留主程序和 `_internal/` 运行目录。
+绿色 ZIP 生成在 `dist/`。构建安装版需要 Inno Setup，在生成程序目录后运行 `.\build_installer.ps1`，安装包生成在 `dist_installer/`。
 
 ## 代码结构
 
@@ -79,7 +83,7 @@ python -m venv .venv
 | `wechat_dl/tasks.py`、`wechat_dl/grab.py` | 下载调度和 MP4 校验 |
 | `wechat_dl/store.py` | 本地作品索引、去重和状态管理 |
 | `tests/` | 解析、下载、存储和界面辅助模块测试 |
-| `build_exe.ps1`、`tools/make_icon.py` | 绿色版构建和图标生成 |
+| `build_exe.ps1`、`build_installer.ps1`、`installer/` | Windows 构建与安装脚本 |
 
 ## 许可证
 
