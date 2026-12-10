@@ -1,0 +1,103 @@
+name: 发布 V3 Windows 绿色版
+on:
+  push:
+    branches: ['release/v3.0.0']
+permissions:
+  contents: read
+concurrency:
+  group: windows-release-v3
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'blue735/wechat-channels-downloader'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: 安装打包依赖
+        run: python -m pip install -r requirements-dev.txt
+      - name: 验证更新功能
+        run: python -m unittest tests.test_updater.GithubReleaseTest tests.test_rules_settings.RulesStartupTest tests.test_update_ui.UpdateFlowTest.test_portable_zip_prompts_to_extract_even_on_installed_copy
+      - name: 构建绿色版
+        run: .\build_exe.ps1
+      - name: 生成 Windows x64 ZIP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = python -c 'from wechat_dl import __version__; print(__version__)'
+          if ($LASTEXITCODE -ne 0 -or "release/v$version" -ne $env:GITHUB_REF_NAME) {
+              throw '应用版本号与发布分支不一致'
+          }
+          $app = Get-Item -LiteralPath 'dist/视频号采集器'
+          $licenseDir = New-Item -ItemType Directory -Path (Join-Path $app.FullName 'third-party-licenses')
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $app.FullName 'LICENSE.txt')
+          $runtime = python -c 'import sys; print(sys.base_prefix)'
+          Copy-Item -LiteralPath (Join-Path $runtime 'LICENSE.txt') -Destination (Join-Path $licenseDir.FullName 'Python-LICENSE.txt')
+          Copy-Item -LiteralPath (Join-Path $app.FullName '_internal/_tk_data/license.terms') -Destination (Join-Path $licenseDir.FullName 'Tk-LICENSE.txt')
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/tcltk/tcl/core-8-6-15/license.terms' -OutFile (Join-Path $licenseDir.FullName 'Tcl-LICENSE.txt')
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/openssl/openssl/openssl-3.0.16/LICENSE.txt' -OutFile (Join-Path $licenseDir.FullName 'OpenSSL-LICENSE.txt')
+          @'
+          from importlib.metadata import distribution
+          from pathlib import Path
+          from shutil import copyfile
+          from zipfile import ZIP_DEFLATED, ZipFile
+          from PyInstaller.archive.readers import CArchiveReader
+          from wechat_dl import __version__
+          from wechat_dl.updater import PORTABLE_FILENAME
+
+          app = Path('dist/视频号采集器')
+          exe = app / '视频号采集器.exe'
+          with exe.open('rb') as image:
+              assert image.read(2) == b'MZ'
+              image.seek(0x3c)
+              pe = int.from_bytes(image.read(4), 'little')
+              image.seek(pe)
+              assert image.read(6) == b'PE\x00\x00d\x86'
+          embedded = CArchiveReader(str(exe)).open_embedded_archive('PYZ.pyz')
+          assert __version__ in embedded.extract('wechat_dl').co_consts
+          for package, original, destination in [
+              ('Pillow', 'LICENSE', 'Pillow-LICENSE.txt'),
+              ('PyInstaller', 'COPYING.txt', 'PyInstaller-COPYING.txt'),
+          ]:
+              dist = distribution(package)
+              license = next(p for p in dist.files if p.name == original and 'licenses' in p.parts)
+              copyfile(dist.locate_file(license), app / 'third-party-licenses' / destination)
+          archive_path = app.parent / PORTABLE_FILENAME.format(__version__)
+          with ZipFile(archive_path, 'x', ZIP_DEFLATED) as archive:
+              for file in sorted(app.rglob('*')):
+                  assert not file.is_symlink()
+                  if file.is_file():
+                      relative = file.relative_to(app)
+                      assert relative.parts[0] in {'视频号采集器.exe', '_internal', 'LICENSE.txt', 'third-party-licenses'}
+                      archive.write(file, (Path(app.name) / relative).as_posix())
+          with ZipFile(archive_path) as archive:
+              assert archive.testzip() is None
+          '@ | python -B -X utf8 -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 发布 V3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notesFile = Join-Path $env:RUNNER_TEMP 'notes-v3.md'
+          $notes = @'
+          微信视频号采集器 V3（3.0.0）适用于 Windows x64。完整解压绿色版后，双击 `视频号采集器.exe` 运行。
+          
+          ## V3 更新
+          
+          - 兼容规则默认从项目的 GitHub 仓库获取，验证通过后在后续扫描中生效。
+          - 在「设置 → 关于 / 更新」中可检查 GitHub Releases，并下载新版绿色包。
+          - 支持自定义更新地址和网络代理。关闭窗口可最小化到系统托盘。
+          - 改善跨盘保存与下载失败记录，便于恢复下载。
+          
+          从旧版升级时，请将新版本解压到独立目录。退出旧程序后，可复制原目录里的 `data/` 和 `downloads/`。
+          '@
+          [IO.File]::WriteAllText($notesFile, $notes)
+          gh release create v3.0.0 'dist/wechat-channels-downloader-v3.0.0-windows-x64.zip' --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --latest --title 'V3 · Windows x64 绿色版' --notes-file $notesFile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
