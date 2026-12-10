@@ -3,7 +3,9 @@
 """系统诊断：给界面"诊断"按钮生成可读的中文报告。
 
 collect()        采集运行环境 / 微信进程 / 扫描规则状态（很快，不扫内存）
-scan_probe()     真正跑一次 scanner.scan_once()（约 1~3 秒，界面里请放后台线程）
+scan_probe()     真正跑一次 scanner.scan_once()（约 1~3 秒，界面里请放后台线程），
+                 v2.8 起返回值多一个 coverage 字段：标题覆盖率 + 来源分布 + 索引规模
+title_coverage() 单独统计一批 MediaItem 的标题覆盖率（供 scan_probe / 度量脚本复用）
 format_report(d) 把 collect()（可并入 scan_probe()）的结果格式化成多行中文文本
 
 用法示例（界面层）：
@@ -46,6 +48,11 @@ _FIELD_ORDER: tuple[str, ...] = (
     "author",
     "duration",
 )
+
+#: 无标题占位符（scanner 生成）：形如 "视频号作品 12:34:56"，不算真实标题
+_PLACEHOLDER_TITLE_RE = re.compile(r"^视频号作品\s*\d{1,2}:\d{2}:\d{2}$")
+#: by_source 里空来源的展示名
+_UNKNOWN_SOURCE_LABEL = "未标注"
 
 
 # ---------------------------------------------------------------------------
@@ -147,10 +154,194 @@ def collect() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 标题覆盖率（v2.8 W1）
+# ---------------------------------------------------------------------------
+def is_placeholder_title(title: object) -> bool:
+    """判断标题是否为空或 scanner 生成的占位符（"视频号作品 HH:MM:SS"）。
+
+    占位符 / 空标题都不算真实标题；其余任何非空文本都按真实标题计。
+    """
+    text = str(title or "").strip()
+    if not text:
+        return True
+    return bool(_PLACEHOLDER_TITLE_RE.match(text))
+
+
+def _collect_index() -> dict:
+    """元数据索引规模（feeds / media）；取不到时降级为 0，绝不抛异常。"""
+    try:
+        from .metaindex import GLOBAL
+
+        raw = GLOBAL.coverage()
+        return {"feeds": int(raw.get("feeds") or 0), "media": int(raw.get("media") or 0)}
+    except Exception as exc:  # noqa: BLE001 —— 诊断面板不能因为索引异常而崩
+        logger.warning("读取元数据索引规模失败：%s: %s", type(exc).__name__, exc)
+        return {"feeds": 0, "media": 0}
+
+
+def empty_coverage() -> dict:
+    """空覆盖率结构（扫描失败/还没有数据时使用），字段与正常结果一致。"""
+    return {
+        "total": 0,
+        "titled": 0,
+        "missing": 0,
+        "rate": 0.0,
+        "by_source": {},
+        "index": _collect_index(),
+    }
+
+
+def title_coverage(items) -> dict:
+    """统计一批 MediaItem 的标题覆盖率。
+
+    返回 {total, titled, missing, rate, by_source, index}：
+      * rate 为百分比（保留 1 位小数），没有条目时为 0.0；
+      * by_source 只统计**有真实标题**的条目：来源为空时记为 "unknown"；
+      * index 为 metaindex 索引规模 {feeds, media}。
+    传入 None / 非法对象时返回全 0 结构，不抛异常。
+    """
+    total = 0
+    titled = 0
+    by_source: dict[str, int] = {}
+    try:
+        sequence = list(items or [])
+    except TypeError:
+        sequence = []
+    for item in sequence:
+        total += 1
+        if is_placeholder_title(getattr(item, "title", "")):
+            continue
+        titled += 1
+        source = str(getattr(item, "title_source", "") or "").strip() or "unknown"
+        by_source[source] = by_source.get(source, 0) + 1
+    missing = total - titled
+    rate = round(titled * 100.0 / total, 1) if total else 0.0
+    return {
+        "total": total,
+        "titled": titled,
+        "missing": missing,
+        "rate": rate,
+        "by_source": by_source,
+        "index": _collect_index(),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 扫描探测（耗时，只在被调用时执行）
 # ---------------------------------------------------------------------------
+def health_snapshot() -> dict:
+    """
+    v2.9.0：解析健康快照（数据形状指标 + 基线 + 最近正常 + 告警）。
+
+    只读取 scanner.last_scan_stats() 与 health.RECORDER 的缓存状态，不额外扫描内存；
+    任何异常都降级为 {"error": ...}，绝不抛给界面。
+    """
+    context: dict = {}
+    try:
+        from . import health as health_mod
+        from . import scanner
+
+        stats = None
+        getter = getattr(scanner, "last_scan_stats", None)
+        if callable(getter):
+            try:
+                raw = getter()
+            except Exception:  # noqa: BLE001 - 扫描指标取不到不影响诊断结构
+                raw = None
+            stats = health_mod.ScanStats.from_dict(raw) if raw else None
+        if stats is None:
+            stats = health_mod.ScanStats()
+        try:
+            alerts = health_mod.RECORDER.record(stats)
+        except Exception:  # noqa: BLE001
+            alerts = []
+        try:
+            baseline = health_mod.RECORDER.baseline()
+        except Exception:  # noqa: BLE001
+            baseline = {}
+        try:
+            last_healthy = health_mod.RECORDER.last_healthy()
+        except Exception:  # noqa: BLE001
+            last_healthy = None
+        try:
+            summary = health_mod.RECORDER.summary_lines()
+        except Exception:  # noqa: BLE001
+            summary = []
+        context = {
+            "stats": stats.to_dict(),
+            "baseline": baseline,
+            "last_healthy": last_healthy,
+            "alerts": [
+                {"kind": getattr(a, "kind", ""), "level": getattr(a, "level", ""),
+                 "message": getattr(a, "message", ""),
+                 "suggestion": getattr(a, "suggestion", ""),
+                 "evidence": getattr(a, "evidence", {})}
+                for a in (alerts or [])
+            ],
+            "summary": summary,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"error": "%s: %s" % (type(exc).__name__, exc)}
+    return context
+
+
+def _format_health_lines(health_block: object) -> list[str]:
+    """把 health_snapshot() 格式化成诊断报告里的几行中文。"""
+    if not isinstance(health_block, dict):
+        return []
+    if health_block.get("error"):
+        return ["【解析健康】无法统计：%s" % health_block["error"]]
+    stats = health_block.get("stats")
+    if not isinstance(stats, dict):
+        return []
+    lines: list[str] = []
+    try:
+        keys = int(stats.get("keys_seen") or 0)
+        paired = int(stats.get("paired") or 0)
+        urls = int(stats.get("urls_full") or 0)
+        native = int(stats.get("native_total") or 0)
+        titled = int(stats.get("titled_native") or 0)
+        nick = int(stats.get("nick_seen") or 0)
+        lines.append(
+            "【解析健康】本次 keys %d / 配对 %d / 完整地址 %d / 标题 %d/%d / nickname %d"
+            % (keys, paired, urls, titled, native, nick))
+        baseline = health_block.get("baseline") if isinstance(health_block.get("baseline"), dict) else {}
+        keys_median = float(baseline.get("keys_median") or 0.0)
+        samples = int(baseline.get("samples") or 0)
+        last = health_block.get("last_healthy")
+        if isinstance(last, dict) and last.get("ts"):
+            when = datetime.fromtimestamp(float(last["ts"])).strftime("%H:%M")
+            lines.append("【解析健康】基线 keys 中位 %.1f（%d 个有效样本）｜最近正常 %s"
+                         % (keys_median, samples, when))
+        else:
+            lines.append("【解析健康】尚无有效基线（多播放几个视频后自动建立）")
+        versions = stats.get("bundle_versions") or []
+        wx_version = str(stats.get("wx_version") or "").strip() or "未知"
+        if versions:
+            lines.append("【解析健康】版本标签：微信 %s、视频号 %s（仅标签，不参与判定）"
+                         % (wx_version, "/".join(str(v) for v in versions)))
+        else:
+            lines.append("【解析健康】版本标签：微信 %s（仅标签，不参与判定）" % wx_version)
+        alerts = health_block.get("alerts") or []
+        if alerts:
+            for alert in alerts[:3]:
+                if not isinstance(alert, dict):
+                    continue
+                lines.append("【解析健康】⚠ %s｜建议：%s"
+                             % (alert.get("message") or "", alert.get("suggestion") or "查看日志"))
+        else:
+            lines.append("【解析健康】告警：无")
+    except Exception as exc:  # noqa: BLE001
+        lines.append("【解析健康】格式化失败：%s" % exc)
+    return lines
+
+
 def scan_probe() -> dict:
-    """实际执行一次 scanner.scan_once()，返回 {ok, elapsed, count, error}。
+    """实际执行一次 scanner.scan_once()，返回 {ok, elapsed, count, error, coverage}。
+
+    coverage（v2.8 新增）：
+        {total, titled, missing, rate, by_source, index:{feeds, media}}
+    扫描失败时 coverage 为全 0 的空结构（index 仍尽量给出），绝不抛异常。
 
     耗时约 1~3 秒，界面里必须放到后台线程调用，不要卡主线程。
     """
@@ -165,6 +356,8 @@ def scan_probe() -> dict:
             "elapsed": round(time.perf_counter() - started, 2),
             "count": count,
             "error": "",
+            "coverage": title_coverage(items),
+            "health": health_snapshot(),
         }
     except Exception as exc:  # noqa: BLE001 —— 微信没开/权限不足都不能崩
         elapsed = round(time.perf_counter() - started, 2)
@@ -174,6 +367,8 @@ def scan_probe() -> dict:
             "elapsed": elapsed,
             "count": 0,
             "error": "%s: %s" % (type(exc).__name__, exc),
+            "coverage": empty_coverage(),
+            "health": health_snapshot(),
         }
 
 
@@ -261,6 +456,48 @@ def _format_scan_line(scan: dict) -> str:
     return "【最近扫描】失败（耗时 %.1fs）：%s" % (elapsed, error)
 
 
+def _format_coverage_line(coverage: object, scan_ok: bool = True) -> str:
+    """把覆盖率字典格式化成一行中文；数据缺失/异常时降级但不抛。"""
+    if not scan_ok:
+        return "标题覆盖率：无法统计（扫描失败）"
+    if not isinstance(coverage, dict):
+        return "标题覆盖率：数据缺失"
+
+    try:
+        total = int(coverage.get("total") or 0)
+        titled = int(coverage.get("titled") or 0)
+        rate = float(coverage.get("rate") or 0.0)
+    except (TypeError, ValueError):
+        return "标题覆盖率：数据无效"
+
+    parts: list[str] = []
+    by_source = coverage.get("by_source")
+    if isinstance(by_source, dict):
+        items: list[tuple[str, int]] = []
+        for name, count in by_source.items():
+            try:
+                n = int(count or 0)
+            except (TypeError, ValueError):
+                n = 0
+            label = _UNKNOWN_SOURCE_LABEL if str(name) in ("", "unknown") else str(name)
+            items.append((label, n))
+        items.sort(key=lambda pair: (-pair[1], pair[0]))
+        parts = ["%s %d" % pair for pair in items if pair[1] > 0]
+    source_text = "来源 %s" % " / ".join(parts) if parts else "来源 无"
+
+    feeds = media = 0
+    index = coverage.get("index")
+    if isinstance(index, dict):
+        try:
+            feeds = int(index.get("feeds") or 0)
+            media = int(index.get("media") or 0)
+        except (TypeError, ValueError):
+            feeds = media = 0
+
+    return "标题覆盖率：%d%%（%d/%d）｜%s｜索引 feeds %d / media %d" % (
+        int(round(rate)), titled, total, source_text, feeds, media)
+
+
 def format_report(d: dict) -> str:
     """把 collect() 的结果格式化成多行中文报告；可并入 scan_probe() 结果。
 
@@ -305,13 +542,34 @@ def format_report(d: dict) -> str:
             lines.extend(_format_rules_lines(d.get("rules")))
 
         scan = d.get("scan")
+        coverage: object = None
+        scan_ok = True
+        coverage = None
+        health_block = None
+        scan_ok = False
         if isinstance(scan, dict):
             lines.append(_format_scan_line(scan))
+            coverage = scan.get("coverage")
+            health_block = scan.get("health")
+            scan_ok = bool(scan.get("ok"))
         elif "ok" in d and ("elapsed" in d or "count" in d):
             # 直接传的就是 scan_probe() 的返回值
             lines.append(_format_scan_line(d))
+            coverage = d.get("coverage")
+            health_block = d.get("health")
+            scan_ok = bool(d.get("ok"))
         elif "scan" not in d:
             lines.append("【最近扫描】尚未执行（点击“扫描探测”按钮执行）")
+        if health_block is None:
+            health_block = d.get("health")
+
+        # v2.8：标题覆盖率（只有拿到扫描结果/coverage 时才输出，保持旧行为不变）
+        if coverage is not None:
+            lines.append(_format_coverage_line(coverage, scan_ok))
+
+        # v2.9.0：解析健康（数据形状 + 版本标签 + 告警）
+        if health_block:
+            lines.extend(_format_health_lines(health_block))
 
         if not lines:
             lines.append("【诊断】没有可显示的数据")

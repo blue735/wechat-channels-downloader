@@ -20,9 +20,12 @@ nickname / videoPlayLen）。哪天微信升级改了字段，只改同目录的
     }
 
 设计要点：
-  * import 本模块不读文件、不抛异常，首次调用时才懒加载 compat.json。
-  * compat.json 缺失 / 解析失败 / 字段缺失 → 回退内置 DEFAULT_RULES 并记 warning，
-    绝不把异常抛给调用方。
+  * import 本模块不读文件、不抛异常，首次调用时才懒加载规则。
+  * **按优先级加载**（v2.9.1 规则热更新）：
+      1) `data/rules/compat_local.json`（用户手动覆盖，程序不改写）
+      2) `data/rules/compat_remote.json`（规则热更新下载，带校验）
+      3) 内置 `compat.json`（打包自带）
+    前一个不存在/损坏时自动回退到下一个，全失败 → 内置 DEFAULT_RULES。
   * 编译后的正则带缓存；改完 json 调 reload() 即可热加载。
   * 所有公开函数持有模块级 RLock，扫描线程与界面线程可同时调用。
 
@@ -30,8 +33,9 @@ nickname / videoPlayLen）。哪天微信升级改了字段，只改同目录的
     get_compiled() -> {"decode_key": Pattern, "url": Pattern, ...}
     window_chars() -> 45000        # 命中点前后各取多少字符
     hosts_replace() -> {"wxapp.tc.qq.com": "finder.video.qq.com", ...}
-    reload()                       # 改完 compat.json 后清缓存
-    source() -> "json" / "default" # 给诊断页用
+    reload()                       # 改完规则文件后清缓存
+    source() -> "local"/"remote"/"json"/"default"   # 给诊断页用
+    active_path() -> 实际生效的规则文件路径（内置默认时为空串）
 """
 from __future__ import annotations
 
@@ -79,7 +83,8 @@ DEFAULT_RULES: dict = {
 _LOCK = threading.RLock()
 _rules_cache: dict | None = None                     # 已归一化的规则
 _compiled_cache: dict[str, re.Pattern] | None = None  # 编译后的正则
-_source: str = "default"                              # "json" / "default"
+_source: str = "default"                              # local / remote / json / default
+_active_path: str = ""                                # 实际生效的规则文件（default 时为空）
 
 
 # ---------------------------------------------------------------------------
@@ -171,29 +176,49 @@ def _default_rules_copy() -> dict:
     return _clone_rules(DEFAULT_RULES)
 
 
+def _candidate_rules_paths() -> list[tuple[str, Path]]:
+    """
+    规则文件候选列表（按优先级）：data/rules 下的本地覆盖 → 远程下载 → 内置 compat.json。
+
+    data 目录取不到时只保留内置文件，保证任何环境下都能加载。
+    """
+    out: list[tuple[str, Path]] = []
+    try:
+        from .paths import data_dir
+        base = data_dir()
+        out.append(("local", base / "rules" / "compat_local.json"))
+        out.append(("remote", base / "rules" / "compat_remote.json"))
+    except Exception:  # noqa: BLE001 - 路径异常时只用内置
+        pass
+    out.append(("json", RULES_PATH))
+    return out
+
+
 def _ensure_loaded_locked() -> None:
-    """懒加载 compat.json（调用前必须已持有 _LOCK）。"""
-    global _rules_cache, _source
+    """懒加载规则（调用前必须已持有 _LOCK）：按 local → remote → 内置 顺序取第一个可用的。"""
+    global _rules_cache, _source, _active_path
     if _rules_cache is not None:
         return
-    try:
-        _rules_cache = _read_rules_file(RULES_PATH)
-        _source = "json"
-    except FileNotFoundError:
-        logger.warning("兼容规则文件不存在：%s，使用内置默认规则", RULES_PATH)
-        _rules_cache = _default_rules_copy()
-        _source = "default"
-    except (OSError, ValueError) as exc:
-        # JSONDecodeError / UnicodeDecodeError 都是 ValueError 子类
-        logger.warning("兼容规则文件读取或解析失败：%s（%s: %s），使用内置默认规则",
-                       RULES_PATH, type(exc).__name__, exc)
-        _rules_cache = _default_rules_copy()
-        _source = "default"
-    except Exception as exc:  # noqa: BLE001 —— 任何意外都不能让调用方崩
-        logger.warning("加载兼容规则出现意外错误：%s（%s: %s），使用内置默认规则",
-                       RULES_PATH, type(exc).__name__, exc)
-        _rules_cache = _default_rules_copy()
-        _source = "default"
+    for label, path in _candidate_rules_paths():
+        if not path.exists():
+            continue
+        try:
+            _rules_cache = _read_rules_file(path)
+            _source = label
+            _active_path = str(path)
+            if label != "json":
+                logger.info("已加载%s规则：%s", "本地覆盖" if label == "local" else "远程更新", path)
+            return
+        except (OSError, ValueError) as exc:
+            logger.warning("规则文件读取或解析失败：%s（%s: %s），尝试下一来源",
+                           path, type(exc).__name__, exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("加载规则出现意外错误：%s（%s: %s），尝试下一来源",
+                           path, type(exc).__name__, exc)
+    logger.warning("没有可用的规则文件，使用内置默认规则")
+    _rules_cache = _default_rules_copy()
+    _source = "default"
+    _active_path = ""
 
 
 # ---------------------------------------------------------------------------
@@ -272,17 +297,25 @@ def hosts_replace() -> dict:
 
 
 def source() -> str:
-    """上次加载的规则来源："json" 表示 compat.json 生效，"default" 表示内置默认值。"""
+    """上次加载的规则来源："local"（手动覆盖）/ "remote"（下载）/ "json"（内置）/ "default"。"""
     with _LOCK:
         _ensure_loaded_locked()
         return _source
 
 
+def active_path() -> str:
+    """实际生效的规则文件路径；使用内置默认规则时返回空串。"""
+    with _LOCK:
+        _ensure_loaded_locked()
+        return _active_path
+
+
 def reload() -> None:
-    """清空规则与正则缓存，下次访问时重新读取 compat.json（热加载）。"""
-    global _rules_cache, _compiled_cache, _source
+    """清空规则与正则缓存，下次访问时按优先级重新读取（热加载）。"""
+    global _rules_cache, _compiled_cache, _source, _active_path
     with _LOCK:
         _rules_cache = None
         _compiled_cache = None
         _source = "default"
-    logger.info("兼容规则缓存已清空，下次访问将重新读取 %s", RULES_PATH)
+        _active_path = ""
+    logger.info("兼容规则缓存已清空，下次访问将按 local → remote → 内置 重新加载")

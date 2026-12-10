@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Downloader._unique_path 同名文件去重测试：依次产出 _2、_3 后缀。"""
+"""下载归档和同名文件处理测试。"""
+import errno
 import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from wechat_dl.scanner import MediaItem
+from wechat_dl import errors
 from wechat_dl.tasks import Downloader
 
 
@@ -49,6 +52,65 @@ class UniquePathTest(unittest.TestCase):
 
         p3 = self.downloader._unique_path(self.item)
         self.assertEqual(p3, self.out_dir / f"{self.base}_3.mp4")
+
+
+class _CrossVolumeSource:
+    drive = "other-volume"
+
+    def __init__(self, path):
+        self.path = path
+
+    def __fspath__(self):
+        return str(self.path)
+
+    def replace(self, target):
+        raise OSError(errno.EXDEV, "simulated cross-volume rename")
+
+    def unlink(self, *, missing_ok=False):
+        self.path.unlink(missing_ok=missing_ok)
+
+
+class PlaceFileTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / "download.part"
+        self.source.write_bytes(b"complete download")
+        self.dest = self.root / "output" / "video.mp4"
+        self.downloader = Downloader(self.dest.parent)
+
+    def test_interrupted_copy_preserves_existing_destination(self):
+        self.dest.write_bytes(b"existing video")
+
+        def interrupted_copy(source, target):
+            target.write_bytes(b"incomplete")
+            raise OSError(errno.EIO, "simulated write interruption")
+
+        with (
+            mock.patch.object(shutil, "copy2", side_effect=interrupted_copy),
+            mock.patch("wechat_dl.tasks.time.sleep"),
+            self.assertRaises(errors.DownloadError),
+        ):
+            self.downloader._place_file(_CrossVolumeSource(self.source), self.dest)
+
+        self.assertEqual(self.dest.read_bytes(), b"existing video")
+        self.assertEqual(list(self.dest.parent.iterdir()), [self.dest])
+        self.assertEqual(self.source.read_bytes(), b"complete download")
+
+    def test_cross_volume_copy_publishes_only_after_copy_finishes(self):
+        copy_file = shutil.copy2
+
+        def observe_copy(source, target):
+            copy_file(source, target)
+            self.assertFalse(self.dest.exists())
+
+        with mock.patch.object(shutil, "copy2", side_effect=observe_copy):
+            self.downloader._place_file(_CrossVolumeSource(self.source), self.dest)
+
+        self.assertEqual(self.dest.read_bytes(), b"complete download")
+        self.assertFalse(self.source.exists())
+        self.assertEqual(list(self.dest.parent.iterdir()), [self.dest])
 
 
 if __name__ == "__main__":

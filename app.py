@@ -143,6 +143,65 @@ def main(argv: list[str] | None = None) -> int:
             pass
         return 0
     try:
+        # v2.8：启动即加载标题缓存（data/meta_cache.json），让上次见过的标题立即可用。
+        # 尊重设置里的 cache_titles=False：用户关闭后既不读旧缓存、也不落盘（隐私）。
+        try:
+            import json
+            from wechat_dl.paths import data_dir
+            from wechat_dl.rules_update import GITHUB_RULES_URL
+
+            cache_enabled = True
+            rules_url = GITHUB_RULES_URL
+            rules_auto = True
+            rules_proxy = ""
+            try:
+                cfg_path = data_dir() / "config.json"
+                if cfg_path.exists():
+                    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        cache_enabled = bool(raw.get("cache_titles", True))
+                        configured_url = raw.get("rules_url")
+                        if isinstance(configured_url, str):
+                            rules_url = configured_url.strip()
+                        configured_auto = raw.get("rules_auto_check")
+                        if isinstance(configured_auto, bool):
+                            rules_auto = configured_auto
+                        proxy = raw.get("network_proxy")
+                        if isinstance(proxy, str):
+                            rules_proxy = proxy.strip()
+            except Exception:  # noqa: BLE001 - 配置坏了按默认开
+                cache_enabled = True
+            if cache_enabled:
+                from wechat_dl.scanner import configure_meta_cache
+                configure_meta_cache(data_dir())
+            # v2.9.1：规则热更新（后台线程、每天一次、失败静默，绝不阻塞启动）
+            if rules_auto and rules_url:
+                try:
+                    import threading
+                    from wechat_dl.rules_update import check_and_update
+
+                    def _auto_rules_check(url=rules_url, proxy=(rules_proxy or None)):
+                        try:
+                            check_and_update(data_dir(), url, force=False, proxy=proxy)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    threading.Thread(target=_auto_rules_check, daemon=True,
+                                     name="rules-auto-check").start()
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001 - 缓存加载失败不影响启动
+            pass
+        # v2.9.0：绑定健康采样文件（只存计数/版本，不含标题/URL/token）
+        try:
+            from wechat_dl.health import RECORDER as health_recorder
+            from wechat_dl.paths import data_dir as _data_dir
+            health_recorder.bind(_data_dir() / "health.json")
+            loader = getattr(health_recorder, "load", None)
+            if callable(loader):
+                loader()
+        except Exception:  # noqa: BLE001
+            pass
         from wechat_dl.gui import main as gui_main
         return gui_main(args)
     except Exception:  # noqa: BLE001  窗口模式下没有控制台，落盘并退出，避免弹错误框卡住

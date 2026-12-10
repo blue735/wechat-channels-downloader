@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """生成应用图标 app.ico（深蓝渐变圆角底 + 白色播放三角和向下箭头）。
 
-用法（需安装 Pillow）：
-    python tools/make_icon.py
-    python tools/make_icon.py --out app.ico
+用法（共享构建环境已装 Pillow）：
+    E:\\PyEnvs\\shared\\Scripts\\python.exe tools\\make_icon.py
+    E:\\PyEnvs\\shared\\Scripts\\python.exe tools\\make_icon.py --out D:\\somewhere\\app.ico
 
 默认输出：<项目根>\\app.ico，包含 16/32/48/64/128/256 六种尺寸。
 build_exe.ps1 会用 app.ico 作为 exe 图标，所以打包前先运行一次本脚本。

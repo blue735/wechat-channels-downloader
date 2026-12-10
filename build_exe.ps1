@@ -147,6 +147,11 @@ if ($HasIcon) {
 }
 $PyiArgs += @(
     '--hidden-import', 'PIL._tkinter_finder',
+    '--hidden-import', 'wechat_dl.tray',
+    '--hidden-import', 'wechat_dl.updater',
+    '--hidden-import', 'wechat_dl.rules_update',
+    '--hidden-import', 'wechat_dl.health',
+    '--hidden-import', 'wechat_dl.winver',
     '--collect-submodules', 'PIL',
     $AppPy
 )
