@@ -1,0 +1,107 @@
+name: 发布 V3.0.1 Windows 安装版和绿色版
+on:
+  push:
+    branches: ['release/v3.0.1']
+permissions:
+  contents: read
+concurrency:
+  group: windows-release-v3.0.1
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'blue735/wechat-channels-downloader'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: 核对源码版本
+        id: version
+        run: |
+          $version = python -c 'from wechat_dl import __version__; print(__version__)'
+          if ($LASTEXITCODE -ne 0 -or $env:GITHUB_REF_NAME -ne "release/v$version") {
+              throw '源码版本与发布分支不一致。'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: 安装构建依赖
+        run: python -m pip install -r requirements-dev.txt
+      - name: 运行自动化测试
+        run: python -m unittest discover -s tests
+      - name: 构建 Windows x64 程序
+        run: .\build_exe.ps1
+      - name: 打包绿色 ZIP
+        run: python -B -X utf8 -m tools.package_windows --zip
+      - name: 准备 Inno Setup 编译器
+        id: inno
+        run: |
+          $version = '6.7.4'
+          $tag = 'is-6_7_4'
+          $name = "innosetup-$version.exe"
+          $url = "https://github.com/jrsoftware/issrc/releases/download/$tag/$name"
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/jrsoftware/issrc/releases/tags/$tag"
+          $asset = $release.assets | Where-Object { $_.name -eq $name -and $_.browser_download_url -eq $url -and $_.state -eq 'uploaded' }
+          if ($release.prerelease -or $asset.digest -notmatch '\Asha256:[0-9a-f]{64}\z') {
+              throw '无法验证 Inno Setup 官方发布附件。'
+          }
+          $installer = Join-Path $env:RUNNER_TEMP $name
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer).Hash.ToLowerInvariant() -ne $asset.digest.Substring(7)) {
+              throw 'Inno Setup 编译器下载校验失败。'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP "inno-setup-$version"
+          $args = @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $dir + '"'))
+          $process = Start-Process -FilePath $installer -ArgumentList $args -WindowStyle Hidden -Wait -PassThru
+          $iscc = Join-Path $dir 'ISCC.exe'
+          if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+              throw "Inno Setup 编译器准备失败（退出码 $($process.ExitCode)）。"
+          }
+          $languages = Join-Path $dir 'Languages'
+          $translation = Join-Path $languages 'ChineseSimplified.isl'
+          if (-not (Test-Path -LiteralPath $translation -PathType Leaf)) {
+              Invoke-WebRequest -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/$tag/Files/Languages/Unofficial/ChineseSimplified.isl" -OutFile $translation
+          }
+          "iscc=$iscc" >> $env:GITHUB_OUTPUT
+      - name: 编译 Windows 安装包
+        env:
+          WX_RELEASE_ISCC: ${{ steps.inno.outputs.iscc }}
+        run: .\build_installer.ps1 -IsccPath $env:WX_RELEASE_ISCC
+      - name: 验证首次安装、覆盖安装和卸载
+        env:
+          WX_RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $setup = "dist_installer/wechat-channels-downloader-v$env:WX_RELEASE_VERSION-windows-x64-setup.exe"
+          .\tests\verify_windows_installer.ps1 -InstallerPath $setup -Version $env:WX_RELEASE_VERSION
+      - name: 发布两个 Windows 附件
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WX_RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $version = $env:WX_RELEASE_VERSION
+          $tag = "v$version"
+          $zip = "dist/wechat-channels-downloader-$tag-windows-x64.zip"
+          $setup = "dist_installer/wechat-channels-downloader-$tag-windows-x64-setup.exe"
+          $notesFile = Join-Path $env:RUNNER_TEMP 'wx-v3.0.1-release.md'
+          $notes = @'
+          微信视频号采集器 V3.0.1 新增 Windows x64 安装版。
+          
+          - **安装版**。下载 `-setup.exe`，按提示完成当前用户安装。可从开始菜单启动，也可在 Windows「已安装的应用」中卸载。
+          - **绿色版**。完整解压 ZIP，双击 `视频号采集器.exe`。
+          - **版本更新**。程序按当前运行方式从 GitHub Releases 获取更新包。安装版可确认后覆盖升级，配置、作品库和下载文件会保留。
+          
+          从绿色版换到安装版时，完成安装并退出旧程序后，可将原目录的 `data/` 和 `downloads/` 复制到安装目录。
+          
+          安装包和主程序均为未签名构建。
+          '@
+          [IO.File]::WriteAllText($notesFile, $notes)
+          gh release create $tag $setup $zip --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --latest --title "V$version · Windows x64 安装版和绿色版" --notes-file $notesFile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
