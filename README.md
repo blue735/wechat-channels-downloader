@@ -6,8 +6,8 @@
 
 V3.0.1 提供 Windows x64 安装版和绿色版。[GitHub Releases](https://github.com/blue735/wechat-channels-downloader/releases/latest)
 
-- **安装版**。运行文件名以 `-setup.exe` 结尾的安装包，按提示安装。完成后可从开始菜单打开，也可在 Windows「已安装的应用」中卸载。卸载会保留配置、作品记录和下载文件。
-- **绿色版**。将 ZIP 完整解压到可写目录，双击 `视频号采集器.exe`。请把 `_internal/` 与 EXE 放在同一目录。
+- **安装版**。运行文件名以 `-setup.exe` 结尾的安装包，按提示安装。完成后可从开始菜单打开，也可在 Windows「已安装的应用」中卸载。卸载会保留配置、作品记录和下载文件。[下载安装包（EXE）](https://github.com/blue735/wechat-channels-downloader/releases/download/v3.0.1/wechat-channels-downloader-v3.0.1-windows-x64-setup.exe)
+- **绿色版**。将 ZIP 完整解压到可写目录，双击 `视频号采集器.exe`。请把 `_internal/` 与 EXE 放在同一目录。[下载绿色版（ZIP）](https://github.com/blue735/wechat-channels-downloader/releases/download/v3.0.1/wechat-channels-downloader-v3.0.1-windows-x64.zip)
 
 适用环境为 Windows x64 和微信桌面客户端，适配基准是微信 `4.2.1.11`。安装程序按当前用户安装，运行采集器需要管理员权限。安装包和主程序为未签名构建。
 
